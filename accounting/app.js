@@ -20,6 +20,9 @@
   var loadVersion = 0;
   var budgetEditing = false;
   var budgetMessage = "";
+  var budgetState = { month: "", status: "idle", amount: null };
+  var budgetRequestId = 0;
+  var budgetBusy = false;
   var $ = function (id) {
     return document.getElementById(id);
   };
@@ -72,25 +75,124 @@
     return "accounting-budget:" + month;
   }
 
-  function renderBudget(month, expenses) {
-    var budget = null;
-    var message = budgetMessage;
-    var storedValue;
+  function migrationMarker(userId, month) {
+    return "accounting-budget-cloud-migrated:" + userId + ":" + month;
+  }
 
+  function activeBudgetRequest(user, version, requestId, month) {
+    return currentUser && currentUser.id === user.id &&
+      loadVersion === version && budgetRequestId === requestId &&
+      $("m").value === month;
+  }
+
+  async function loadBudget(month) {
+    if (!currentUser || !/^[0-9]{4}-(0[1-9]|1[0-2])$/.test(month)) return;
+    var user = currentUser;
+    var version = loadVersion;
+    var requestId = ++budgetRequestId;
+    budgetState = { month: month, status: "loading", amount: null };
+    render();
     try {
-      storedValue = window.localStorage.getItem(budgetKey(month));
+      var result = await db.from("monthly_budgets")
+        .select("amount").eq("user_id", user.id).eq("month", month).maybeSingle();
+      if (!activeBudgetRequest(user, version, requestId, month)) return;
+      if (result.error) throw result.error;
+      var row = result.data;
+      // Migrate only when cloud is empty, and only once for this user/month/device.
+      var marker = migrationMarker(user.id, month);
+      if (!row) {
+        var oldValue = null;
+        var alreadyMigrated = false;
+        try {
+          oldValue = window.localStorage.getItem(budgetKey(month));
+          alreadyMigrated = window.localStorage.getItem(marker) === "1";
+        } catch (storageError) {
+          // Cloud remains usable even if browser storage is disabled.
+        }
+        var oldAmount = Number(oldValue);
+        if (!alreadyMigrated && oldValue !== null && Number.isFinite(oldAmount) && oldAmount > 0) {
+          var inserted = await db.from("monthly_budgets")
+            .upsert({ user_id: user.id, month: month, amount: oldAmount },
+              { onConflict: "user_id,month", ignoreDuplicates: true });
+          if (!activeBudgetRequest(user, version, requestId, month)) return;
+          if (inserted.error) throw inserted.error;
+          var refreshed = await db.from("monthly_budgets")
+            .select("amount").eq("user_id", user.id).eq("month", month).maybeSingle();
+          if (!activeBudgetRequest(user, version, requestId, month)) return;
+          if (refreshed.error) throw refreshed.error;
+          row = refreshed.data;
+        }
+      }
+      var amount = row ? Number(row.amount) : null;
+      if (row && (!Number.isFinite(amount) || amount <= 0)) {
+        throw new Error("雲端預算金額無效，請檢查資料表。 ");
+      }
+      // Preserve the original local value as a backup; marker prevents resurrection after deletion.
+      if (row) {
+        try { window.localStorage.setItem(marker, "1"); } catch (storageError) {}
+      }
+      budgetState = { month: month, status: "ready", amount: amount };
+      budgetMessage = "";
     } catch (error) {
-      message = "無法讀取本機預算，請檢查瀏覽器儲存設定。";
+      if (!activeBudgetRequest(user, version, requestId, month)) return;
+      budgetState = { month: month, status: "error", amount: null };
+      budgetMessage = "雲端預算載入失敗：" + (error.message || "請檢查網路後重試");
     }
+    render();
+  }
 
-    if (storedValue !== null && storedValue !== undefined) {
-      var storedBudget = Number(storedValue);
-      if (Number.isFinite(storedBudget) && storedBudget > 0) {
-        budget = storedBudget;
-      } else if (storedBudget !== 0) {
-        message = "本機預算資料無效，請重新設定。";
+  async function saveBudget(month, amount) {
+    if (budgetBusy || !currentUser || budgetState.month !== month || budgetState.status !== "ready") return;
+    var user = currentUser;
+    var version = loadVersion;
+    budgetBusy = true;
+    var controls = $("budgetContent").querySelectorAll("button, input");
+    controls.forEach(function (element) { element.disabled = true; });
+    try {
+      var result;
+      if (amount === 0) {
+        result = await db.from("monthly_budgets").delete()
+          .eq("user_id", user.id).eq("month", month);
+      } else {
+        result = await db.from("monthly_budgets")
+          .upsert({ user_id: user.id, month: month, amount: amount },
+            { onConflict: "user_id,month" });
+      }
+      if (result.error) throw result.error;
+      if (!currentUser || currentUser.id !== user.id || version !== loadVersion) return;
+      try { window.localStorage.setItem(migrationMarker(user.id, month), "1"); } catch (storageError) {}
+      if ($("m").value === month) {
+        budgetState = { month: month, status: "ready", amount: amount === 0 ? null : amount };
+        budgetEditing = false;
+        budgetMessage = "";
+        render();
+      }
+    } catch (error) {
+      if (currentUser && currentUser.id === user.id && version === loadVersion && $("m").value === month) {
+        var msg = $("budgetMessage");
+        if (msg) msg.textContent = "雲端預算儲存失敗，原資料未變更：" + (error.message || "請稍後再試");
+      }
+    } finally {
+      budgetBusy = false;
+      if (currentUser && currentUser.id === user.id && version === loadVersion && $("m").value === month) {
+        $("budgetContent").querySelectorAll("button, input").forEach(function (element) { element.disabled = false; });
       }
     }
+  }
+
+  function renderBudget(month, expenses) {
+    if (currentUser && budgetState.month !== month) {
+      loadBudget(month);
+      return;
+    }
+    if (currentUser && budgetState.status !== "ready") {
+      $("budgetContent").innerHTML = '<p class="budget-message" role="status">' +
+        esc(budgetState.status === "loading" ? "正在載入雲端預算…" : budgetMessage) + '</p>' +
+        (budgetState.status === "error" ? '<button class="secondary" type="button" data-budget-action="retry">重新載入</button>' : "");
+      return;
+    }
+    var budget = budgetState.amount;
+    var message = budgetMessage;
 
     var messageHtml = '<p id="budgetMessage" class="budget-message" role="status" aria-live="polite">' + esc(message) + "</p>";
     if (budgetEditing) {
@@ -307,6 +409,10 @@
     authInitialized = true;
     currentUser = nextUser;
     loadVersion += 1;
+    budgetRequestId += 1;
+    budgetState = { month: "", status: "idle", amount: null };
+    budgetEditing = false;
+    budgetMessage = "";
     $("authPanel").hidden = !!currentUser;
     $("appPanel").hidden = !currentUser;
     $("authMsg").textContent = "";
@@ -519,13 +625,12 @@
   };
   $("budgetCard").addEventListener("click", function (event) {
     var button = event.target.closest("[data-budget-action]");
-    if (!button) {
-      return;
-    }
-
+    if (!button || budgetBusy) return;
     var action = button.getAttribute("data-budget-action");
     var month = $("m").value;
-    if (action === "edit") {
+    if (action === "retry") {
+      loadBudget(month);
+    } else if (action === "edit" && budgetState.status === "ready") {
       budgetEditing = true;
       budgetMessage = "";
       render();
@@ -535,48 +640,23 @@
       budgetMessage = "";
       render();
     } else if (action === "clear") {
-      try {
-        window.localStorage.removeItem(budgetKey(month));
-      } catch (error) {
-        budgetMessage = "無法清除本機預算，請檢查瀏覽器儲存設定。";
-        render();
-        return;
-      }
-      budgetEditing = false;
-      budgetMessage = "";
-      render();
+      saveBudget(month, 0);
     }
   });
   $("budgetCard").addEventListener("submit", function (event) {
-    if (event.target.id !== "budgetForm") {
-      return;
-    }
+    if (event.target.id !== "budgetForm") return;
     event.preventDefault();
-
+    if (budgetBusy) return;
     var rawValue = $("budgetAmount").value.trim();
     var budget = Number(rawValue);
     if (!rawValue || !Number.isFinite(budget) || budget < 0) {
       $("budgetMessage").textContent = "請輸入有效且不小於 0 的預算金額。";
       return;
     }
-
-    var month = $("m").value;
-    try {
-      if (budget === 0) {
-        window.localStorage.removeItem(budgetKey(month));
-      } else {
-        window.localStorage.setItem(budgetKey(month), String(budget));
-      }
-    } catch (error) {
-      $("budgetMessage").textContent = "無法儲存本機預算，請檢查瀏覽器儲存設定。";
-      return;
-    }
-
-    budgetEditing = false;
-    budgetMessage = "";
-    render();
+    saveBudget($("m").value, budget);
   });
   $("m").onchange = function () {
+    budgetRequestId += 1;
     budgetEditing = false;
     budgetMessage = "";
     render();
